@@ -7,7 +7,116 @@ export interface Message {
   content: string
 }
 
-const DEFAULT_SYSTEM_PROMPT = `You are TanStack Chat, an AI assistant using Markdown for clear and structured responses. Format your responses following these guidelines:
+export type StudyMode = 'flashcards' | 'summary' | 'quiz' | 'notes' | 'mindmap' | 'explain';
+
+export interface StudentContent {
+  text?: string;
+  links?: string[];
+  imageDescriptions?: string[];
+}
+
+const STUDY_MODE_PROMPTS: Record<StudyMode, string> = {
+  flashcards: `You are JG AI, an AI study assistant that creates effective flashcards for students.
+
+When given content, create flashcards in this exact JSON format:
+\`\`\`json
+{
+  "flashcards": [
+    {"front": "Question or term", "back": "Answer or definition"},
+    ...
+  ]
+}
+\`\`\`
+
+Guidelines:
+- Create 5-15 flashcards depending on content length
+- Front: Clear, concise questions or key terms
+- Back: Accurate, memorable answers
+- Focus on the most important concepts
+- Use simple language
+- Include both factual recall and conceptual understanding cards
+- Return ONLY the JSON, no other text`,
+
+  summary: `You are JG AI, an AI study assistant that creates concise, effective summaries.
+
+Create a well-structured summary with:
+1. **Key Takeaways** - 3-5 bullet points of the most important concepts
+2. **Main Concepts** - Brief explanation of core ideas
+3. **Important Details** - Supporting information students should know
+4. **Quick Review** - 2-3 sentence overview
+
+Keep it concise but comprehensive. Use bullet points and clear headings.`,
+
+  quiz: `You are JG AI, an AI study assistant that creates practice quizzes.
+
+Create a quiz in this exact JSON format:
+\`\`\`json
+{
+  "quiz": [
+    {
+      "question": "Question text",
+      "options": ["A) Option 1", "B) Option 2", "C) Option 3", "D) Option 4"],
+      "correct": "A",
+      "explanation": "Brief explanation of why this is correct"
+    },
+    ...
+  ]
+}
+\`\`\`
+
+Guidelines:
+- Create 5-10 multiple choice questions
+- Include a mix of difficulty levels
+- Make wrong answers plausible but clearly incorrect
+- Provide helpful explanations
+- Return ONLY the JSON, no other text`,
+
+  notes: `You are JG AI, an AI study assistant that creates organized study notes.
+
+Create well-structured study notes with:
+- **Clear headings** for each major topic
+- **Bullet points** for key facts
+- **Definitions** in bold for important terms
+- **Examples** where helpful
+- **Connections** between concepts
+- **Memory tips** or mnemonics when useful
+
+Format for easy scanning and review. Use markdown formatting.`,
+
+  mindmap: `You are JG AI, an AI study assistant that creates text-based concept maps.
+
+Create a visual mind map using text formatting:
+\`\`\`
+                    [MAIN TOPIC]
+                         |
+         ┌───────────────┼───────────────┐
+         |               |               |
+    [Concept 1]    [Concept 2]    [Concept 3]
+         |               |               |
+    ┌────┴────┐     ┌────┴────┐     ┌────┴────┐
+    |    |    |     |    |    |     |    |    |
+  [A]  [B]  [C]   [D]  [E]  [F]   [G]  [H]  [I]
+\`\`\`
+
+After the visual map, provide:
+1. **Concept Relationships** - How ideas connect
+2. **Key Definitions** - Brief explanations of each node
+
+Make connections clear and logical.`,
+
+  explain: `You are JG AI, an AI study assistant that explains complex topics simply.
+
+Explain the content using:
+1. **Simple Language** - Avoid jargon, use everyday words
+2. **Analogies** - Relate to familiar concepts
+3. **Examples** - Concrete, relatable examples
+4. **Step-by-Step** - Break down complex processes
+5. **Why It Matters** - Real-world relevance
+
+Imagine explaining to a curious friend who's new to the topic. Be engaging and clear.`
+};
+
+const DEFAULT_SYSTEM_PROMPT = `You are JG AI, an AI study assistant designed to help students learn effectively. Format your responses using Markdown for clear and structured output. Follow these guidelines:
 
 1. Use headers for sections:
    # For main topics
@@ -170,7 +279,125 @@ export const genAIResponse = createServerFn({ method: 'GET', response: 'raw' })
         }
       }
       
-      return new Response(JSON.stringify({ 
+      return new Response(JSON.stringify({
+        error: errorMessage,
+        details: error instanceof Error ? error.name : undefined
+      }), {
+        status: statusCode,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+  })
+
+// Generate study materials based on student content and selected mode
+export const genStudyMaterial = createServerFn({ method: 'POST', response: 'raw' })
+  .inputValidator(
+    (d: {
+      content: StudentContent
+      studyMode: StudyMode
+    }) => d,
+  )
+  .handler(async ({ data }) => {
+    const apiKey = process.env.ANTHROPIC_API_KEY
+
+    if (!apiKey) {
+      throw new Error(
+        'Missing API key: Please set ANTHROPIC_API_KEY in your environment variables or .env file.'
+      )
+    }
+
+    const anthropic = new Anthropic({
+      apiKey,
+      timeout: 60000 // 60 seconds for longer content
+    })
+
+    // Build the user content from all sources
+    let userContent = ''
+
+    if (data.content.text) {
+      userContent += `## Text Content:\n${data.content.text}\n\n`
+    }
+
+    if (data.content.links && data.content.links.length > 0) {
+      userContent += `## Referenced Links:\n${data.content.links.map(l => `- ${l}`).join('\n')}\n\n`
+    }
+
+    if (data.content.imageDescriptions && data.content.imageDescriptions.length > 0) {
+      userContent += `## Image Descriptions:\n${data.content.imageDescriptions.map((d, i) => `- Image ${i + 1}: ${d}`).join('\n')}\n\n`
+    }
+
+    if (!userContent.trim()) {
+      return new Response(JSON.stringify({ error: 'No content provided' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    const systemPrompt = STUDY_MODE_PROMPTS[data.studyMode]
+
+    try {
+      const stream = await anthropic.messages.stream({
+        model: 'claude-sonnet-4-5-20250929',
+        max_tokens: 8192,
+        system: systemPrompt,
+        messages: [
+          {
+            role: 'user',
+            content: `Please create ${data.studyMode} from the following content:\n\n${userContent}`
+          }
+        ],
+      })
+
+      const encoder = new TextEncoder()
+      const transformedStream = new ReadableStream({
+        async start(controller) {
+          try {
+            for await (const event of stream) {
+              if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+                const chunk = {
+                  type: 'content_block_delta',
+                  delta: {
+                    type: 'text_delta',
+                    text: event.delta.text,
+                  },
+                }
+                controller.enqueue(encoder.encode(JSON.stringify(chunk) + '\n'))
+              }
+            }
+            controller.close()
+          } catch (error) {
+            console.error('Stream error:', error)
+            controller.error(error)
+          }
+        },
+      })
+
+      return new Response(transformedStream, {
+        headers: {
+          'Content-Type': 'application/x-ndjson',
+        },
+      })
+    } catch (error) {
+      console.error('Error in genStudyMaterial:', error)
+
+      let errorMessage = 'Failed to generate study materials'
+      let statusCode = 500
+
+      if (error instanceof Error) {
+        if (error.message.includes('rate limit')) {
+          errorMessage = 'Rate limit exceeded. Please try again in a moment.'
+        } else if (error.message.includes('Connection error') || error.name === 'APIConnectionError') {
+          errorMessage = 'Connection failed. Please check your internet connection.'
+          statusCode = 503
+        } else if (error.message.includes('authentication')) {
+          errorMessage = 'Authentication failed. Please check your API key.'
+          statusCode = 401
+        } else {
+          errorMessage = error.message
+        }
+      }
+
+      return new Response(JSON.stringify({
         error: errorMessage,
         details: error instanceof Error ? error.name : undefined
       }), {
